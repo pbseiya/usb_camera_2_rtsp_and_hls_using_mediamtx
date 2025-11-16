@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Local Camera to MediaMTX (WHIP/HLS)</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.0.2/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body { background-color: #f0f2f5; }
+        .container { max-width: 960px; }
+        #video-preview { background-color: #000; border: 1px solid #ddd; max-width: 100%; }
+    </style>
+</head>
+<body>
+    <div class="container mt-4">
+        <div class="card">
+            <div class="card-header bg-primary text-white">
+                <h4>ทดสอบส่งภาพจากกล้องไป MediaMTX</h4>
+            </div>
+            <div class="card-body">
+                <p class="card-text">ทดสอบการส่งสตรีมจากกล้องในเครื่องนี้ไปยัง MediaMTX Server (`192.168.1.124`) ผ่าน WHIP และแสดงผลกลับมาเป็น HLS</p>
+                <hr>
+                <div class="row g-3 align-items-end">
+                    <div class="col-md-4">
+                        <label for="cameraSelect" class="form-label">1. เลือกกล้อง</label>
+                        <select id="cameraSelect" class="form-select"></select>
+                    </div>
+                    <div class="col-md-3">
+                        <label for="resolutionSelect" class="form-label">2. ความละเอียด</label>
+                        <select id="resolutionSelect" class="form-select" disabled></select>
+                    </div>
+                    <div class="col-md-2">
+                        <label for="fpsSelect" class="form-label">3. FPS</label>
+                        <select id="fpsSelect" class="form-select" disabled></select>
+                    </div>
+                    <div class="col-auto">
+                        <button class="btn btn-success" id="startStreamBtn" disabled>🚀 Start Streaming</button>
+                        <button class="btn btn-danger" id="stopStreamBtn" style="display: none;">⏹️ Stop Streaming</button>
+                    </div>
+                </div>
+                <div id="status" class="mt-3 text-muted">กรุณาอนุญาตให้เข้าถึงกล้องและเลือกกล้อง</div>
+                <div id="url-display" class="mt-3" style="display: none;">
+                    <h6>Stream URLs:</h6>
+                    <div class="input-group input-group-sm mb-2">
+                        <span class="input-group-text">HLS URL</span>
+                        <input type="text" id="hlsUrl" class="form-control" readonly>
+                    </div>
+                    <div class="input-group input-group-sm">
+                        <span class="input-group-text">RTSP URL</span>
+                        <input type="text" id="rtspUrl" class="form-control" readonly>
+                    </div>
+                </div>
+                <div class="row mt-3">
+                    <div class="col-md-6"><h5>Local Preview</h5><video id="local-preview" muted autoplay playsinline style="width:100%; background:#000;"></video></div>
+                    <div class="col-md-6"><h5>HLS Stream (from MediaMTX)</h5><video id="hls-preview" controls autoplay playsinline style="width:100%; background:#000;"></video></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+    <script>
+        // --- Configuration ---
+        const API_HOST = '192.168.1.124'; // <-- This should be the IP or Hostname of your MediaMTX server
+        const HLS_BASE_URL = `https://${API_HOST}:8888`;
+        const WHIP_BASE_URL = `https://${API_HOST}:8889`;
+
+        // --- Elements ---
+        const cameraSelect = document.getElementById('cameraSelect');
+        const resolutionSelect = document.getElementById('resolutionSelect');
+        const fpsSelect = document.getElementById('fpsSelect');
+        const startStreamBtn = document.getElementById('startStreamBtn');
+        const stopStreamBtn = document.getElementById('stopStreamBtn');
+        const localVideo = document.getElementById('local-preview');
+        const hlsVideo = document.getElementById('hls-preview');
+        const statusDiv = document.getElementById('status');
+        const urlDisplayDiv = document.getElementById('url-display');
+
+        // --- State ---
+        let localStream = null;
+        let hls = null;
+        let whipConnection = null;
+
+        // --- Main Logic ---
+        async function initialize() {
+            try {
+                // Request permission first
+                const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+                stream.getTracks().forEach(track => track.stop()); // Release immediately
+
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                const videoDevices = devices.filter(d => d.kind === 'videoinput');
+
+                if (videoDevices.length === 0) {
+                    statusDiv.textContent = '❌ ไม่พบกล้อง';
+                    return;
+                }
+
+                cameraSelect.innerHTML = '<option value="">-- เลือกกล้อง --</option>';
+                videoDevices.forEach(device => {
+                    const option = document.createElement('option');
+                    option.value = device.deviceId;
+                    option.textContent = device.label || `Camera ${cameraSelect.options.length}`;
+                    cameraSelect.appendChild(option);
+                });
+                statusDiv.textContent = '✅ พบกล้องแล้ว กรุณาเลือกกล้องเพื่อดูความละเอียดที่รองรับ';
+
+            } catch (err) {
+                statusDiv.innerHTML = `❌ <strong>Camera Permission Error:</strong> ${err.message}. Please allow camera access in your browser settings and refresh the page.`;
+                console.error(err);
+            }
+        }
+
+        async function updateSupportedModes() {
+            const deviceId = cameraSelect.value;
+            if (!deviceId) return;
+
+            resolutionSelect.disabled = true;
+            fpsSelect.disabled = true;
+            startStreamBtn.disabled = true;
+            resolutionSelect.innerHTML = '<option>กำลังโหลด...</option>';
+
+            // Test common resolutions
+            const resolutionsToTest = [
+                { width: 1920, height: 1080, label: '1920x1080 (Full HD)' },
+                { width: 1280, height: 720, label: '1280x720 (HD)' },
+                { width: 640, height: 480, label: '640x480 (VGA)' },
+            ];
+            const frameRatesToTest = [60, 30, 24, 15];
+            const supportedResolutions = [];
+
+            for (const res of resolutionsToTest) {
+                const supportedFps = [];
+                for (const fps of frameRatesToTest) {
+                    try {
+                        const stream = await navigator.mediaDevices.getUserMedia({
+                            video: { deviceId: { exact: deviceId }, width: { exact: res.width }, height: { exact: res.height }, frameRate: { exact: fps } }
+                        });
+                        supportedFps.push(fps);
+                        stream.getTracks().forEach(t => t.stop());
+                    } catch (e) {}
+                }
+                if (supportedFps.length > 0) {
+                    supportedResolutions.push({ ...res, supportedFps });
+                }
+            }
+
+            resolutionSelect.innerHTML = '';
+            if (supportedResolutions.length > 0) {
+                supportedResolutions.forEach(res => {
+                    const option = document.createElement('option');
+                    option.value = `${res.width}x${res.height}`;
+                    option.textContent = res.label;
+                    option.dataset.supportedFps = JSON.stringify(res.supportedFps);
+                    resolutionSelect.appendChild(option);
+                });
+                resolutionSelect.disabled = false;
+                updateFpsOptions();
+                startStreamBtn.disabled = false;
+                await updateLocalPreview(); // Show preview immediately
+            } else {
+                resolutionSelect.innerHTML = '<option>ไม่พบโหมดที่รองรับ</option>';
+            }
+        }
+
+        function updateFpsOptions() {
+            const selectedOption = resolutionSelect.options[resolutionSelect.selectedIndex];
+            if (!selectedOption || !selectedOption.dataset.supportedFps) return;
+            const supportedFps = JSON.parse(selectedOption.dataset.supportedFps);
+            fpsSelect.innerHTML = '';
+            supportedFps.forEach(fps => {
+                const option = document.createElement('option');
+                option.value = fps;
+                option.textContent = `${fps} FPS`;
+                fpsSelect.appendChild(option);
+            });
+            fpsSelect.disabled = false;
+        }
+
+        async function updateLocalPreview() {
+            if (localStream) {
+                localStream.getTracks().forEach(track => track.stop());
+            }
+            if (!cameraSelect.value || !resolutionSelect.value || !fpsSelect.value) {
+                localVideo.srcObject = null;
+                return;
+            }
+            const deviceId = cameraSelect.value;
+            const [width, height] = resolutionSelect.value.split('x').map(Number);
+            const fps = parseInt(fpsSelect.value);
+            const constraints = { video: { deviceId: { exact: deviceId }, width: { exact: width }, height: { exact: height }, frameRate: { exact: fps } } };
+            localStream = await navigator.mediaDevices.getUserMedia(constraints);
+            localVideo.srcObject = localStream;
+        }
+
+        async function startStreaming() {
+            stopStreaming(); // Stop any existing stream first
+            startStreamBtn.disabled = true;
+            startStreamBtn.innerHTML = `<span class="spinner-border spinner-border-sm"></span> กำลังเชื่อมต่อ...`;
+
+            try {
+                await updateLocalPreview(); // Ensure we have the latest stream
+                if (!localStream) throw new Error("Could not get camera stream.");
+
+                const streamName = `localtest-${Date.now()}`;
+                const isPublished = await publishViaWhip(streamName);
+
+                if (isPublished) {
+                    const hlsStreamUrl = `${HLS_BASE_URL}/${streamName}/index.m3u8`;
+                    const rtspStreamUrl = `rtsp://${API_HOST}:8554/${streamName}`;
+                    
+                    document.getElementById('hlsUrl').value = hlsStreamUrl;
+                    document.getElementById('rtspUrl').value = rtspStreamUrl;
+                    urlDisplayDiv.style.display = 'block';
+
+                    console.log(`Stream published. HLS URL: ${hlsStreamUrl}`);
+                    console.log(`RTSP URL: ${rtspStreamUrl}`);
+                    statusDiv.textContent = 'ส่งภาพไปที่เซิร์ฟเวอร์แล้ว, กำลังรอ HLS manifest...';
+                    
+                    await new Promise(resolve => setTimeout(resolve, 4000)); // Wait for server to create manifest
+                    startHlsPlayer(hlsStreamUrl);
+                    startStreamBtn.style.display = 'none';
+                    stopStreamBtn.style.display = 'inline-block';
+                }
+            } catch (err) {
+                console.error("Start Streaming Error:", err);
+                let errorMsg = `❌ Error: ${err.message}`;
+                if (err instanceof TypeError && err.message.includes('Failed to fetch')) {
+                    errorMsg += `<br><small>อาจเกิดจากปัญหาใบรับรอง (Certificate) ที่ไม่น่าเชื่อถือ ให้ลองเปิด <a href="${WHIP_BASE_URL}" target="_blank">WHIP URL</a> ในแท็บใหม่แล้วกดยอมรับความเสี่ยง จากนั้นลองอีกครั้ง</small>`;
+                }
+                statusDiv.innerHTML = errorMsg;
+                cleanupWhipAndHls(); // Clean up only streaming components, not the local preview
+            }
+        }
+
+        function stopStreaming() {
+            if (hls) {
+                hls.destroy();
+                hls = null;
+            }
+            if (whipConnection) {
+                whipConnection.close();
+                whipConnection = null;
+            }
+            if (localStream) {
+                localStream.getTracks().forEach(track => track.stop());
+                localStream = null;
+            }
+            localVideo.srcObject = null;
+            hlsVideo.src = '';
+            statusDiv.textContent = 'หยุดการสตรีมแล้ว';
+            urlDisplayDiv.style.display = 'none';
+            startStreamBtn.style.display = 'inline-block';
+            stopStreamBtn.style.display = 'none';
+            startStreamBtn.disabled = false;
+            startStreamBtn.innerHTML = '🚀 Start Streaming';
+        }
+
+        function cleanupWhipAndHls() {
+            if (hls) { hls.destroy(); hls = null; }
+            if (whipConnection) { whipConnection.close(); whipConnection = null; }
+            hlsVideo.src = '';
+            startStreamBtn.disabled = false;
+            startStreamBtn.innerHTML = '🚀 Start Streaming';
+            startStreamBtn.style.display = 'inline-block';
+            stopStreamBtn.style.display = 'none';
+        }
+
+        function startHlsPlayer(hlsUrl) {
+            if (Hls.isSupported()) {
+                hls = new Hls({ lowLatencyMode: true, maxBufferLength: 10, backBufferLength: 5 });
+                hls.loadSource(hlsUrl);
+                hls.attachMedia(hlsVideo);
+                hls.on(Hls.Events.MANIFEST_PARSED, () => hlsVideo.play());
+                hls.on(Hls.Events.ERROR, (event, data) => {
+                    console.error('HLS.js error:', data);
+                    if (data.fatal) {
+                        statusDiv.textContent = `❌ HLS Error: ${data.details}. ลองรีเฟรชหน้าเว็บ`;
+                    }
+                });
+                statusDiv.textContent = `✅ กำลังเล่นสตรีม HLS`;
+            } else {
+                alert('HLS is not supported in your browser.');
+            }
+        }
+
+        async function publishViaWhip(streamName) {
+            const whipUrl = `${WHIP_BASE_URL}/${streamName}/whip`; // MediaMTX v1+ uses path name directly for WHIP
+            console.log(`Attempting WHIP connection to: ${whipUrl}`);
+            whipConnection = new RTCPeerConnection();
+
+            // Use addTransceiver for more robust track and codec handling
+            const videoTrack = localStream.getVideoTracks()[0];
+            if (videoTrack) {
+                whipConnection.addTransceiver(videoTrack, { direction: 'sendonly' });
+            }
+
+            const iceGatheringPromise = new Promise((resolve, reject) => {
+                const timeout = setTimeout(() => reject(new Error('ICE gathering timed out.')), 10000);
+                whipConnection.onicecandidate = (event) => {
+                    if (event.candidate === null) {
+                        clearTimeout(timeout);
+                        resolve();
+                    }
+                };
+            });
+
+            const connectionPromise = new Promise((resolve, reject) => {
+                const timeout = setTimeout(() => reject(new Error('Connection timed out.')), 15000);
+                whipConnection.onconnectionstatechange = () => {
+                    console.log(`Connection State: ${whipConnection.connectionState}`);
+                    if (whipConnection.connectionState === 'connected') {
+                        clearTimeout(timeout);
+                        resolve();
+                    } else if (whipConnection.connectionState === 'failed') {
+                        clearTimeout(timeout);
+                        reject(new Error('Connection failed.'));
+                    }
+                };
+            });
+
+            const offer = await whipConnection.createOffer();
+            // Force H.264 codec by manipulating the SDP
+            offer.sdp = forceH264(offer.sdp);
+            await whipConnection.setLocalDescription(offer);
+ 
+            await iceGatheringPromise;
+            console.log("ICE gathering complete. Sending offer with candidates.");
+
+            const response = await fetch(whipUrl, {
+                method: 'POST',
+                body: whipConnection.localDescription.sdp,
+                headers: { 'Content-Type': 'application/sdp' }
+            });
+
+            if (!response.ok) {
+                throw new Error(`WHIP request failed: ${response.status} ${response.statusText}`);
+            }
+
+            const answerSdp = await response.text();
+            await whipConnection.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+            await connectionPromise;
+            console.log('WebRTC connection successfully established.');
+            return true;
+        }
+
+        function forceH264(sdp) {
+            const lines = sdp.split('\r\n');
+            let mLineIndex = -1;
+            for (let i = 0; i < lines.length; i++) {
+                if (lines[i].startsWith('m=video')) {
+                    mLineIndex = i;
+                    break;
+                }
+            }
+            if (mLineIndex === -1) return sdp;
+
+            const mLine = lines[mLineIndex];
+            const rtpmapRegex = /a=rtpmap:(\d+) H264/i;
+            const h264PayloadType = lines.map(line => line.match(rtpmapRegex)).find(match => match)?.[1];
+            if (!h264PayloadType) return sdp;
+
+            const mLineParts = mLine.split(' ');
+            const newMLine = [mLineParts[0], mLineParts[1], mLineParts[2], h264PayloadType, ...mLineParts.slice(3).filter(pt => pt !== h264PayloadType)].join(' ');
+            lines[mLineIndex] = newMLine;
+            return lines.join('\r\n');
+        }
+
+        // --- Event Listeners ---
+        cameraSelect.addEventListener('change', updateSupportedModes);
+        resolutionSelect.addEventListener('change', updateLocalPreview);
+        fpsSelect.addEventListener('change', updateLocalPreview);
+        startStreamBtn.addEventListener('click', startStreaming);
+        stopStreamBtn.addEventListener('click', stopStreaming);
+
+        // --- Initial Load ---
+        initialize();
+    </script>
+</body>
+</html>

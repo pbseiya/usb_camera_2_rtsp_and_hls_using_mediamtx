@@ -1,0 +1,27 @@
+# Logs
+*.log
+
+# MediaMTX generated files
+# Recording directory as defined in mediamtx.yml
+recordings/
+mediamtx_simple_rtsp/recordings/
+
+# HLS segments directory if saved to disk
+# hls_segments/
+
+# Certificates and private keys for TLS/HTTPS
+# These should never be committed to version control
+*.key
+*.crt
+*.pem
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+
+# IDE and editor configuration
+.vscode/
+.idea/
+*.suo
+*.user
+*.sln.docstates
